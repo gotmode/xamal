@@ -8,21 +8,24 @@ defmodule Xamal.BlueGreen do
   alias Xamal.Commands.{Caddy, Server, Systemd}
   alias Xamal.{Configuration, HealthCheck}
 
+  @stop_timeout_buffer_seconds 30
+
   def swap(host, config, version, opts, context) do
     refuse_renamed_release!(host, config)
     ports = select_ports(host, config)
+    rollback_version = Keyword.get(opts, :rollback_version)
+    skip_hooks = Keyword.get(opts, :skip_hooks, true)
     sync_unit(host, config)
-    ssh_exec(host, Server.link_current(config, version), config)
+    ssh_exec!(host, Server.link_current(config, version), config)
     # A slot gets no traffic until it passed the health check below.
     rotate(host, config, :out, ports.new)
-    ssh_exec(host, Systemd.start(config, ports.new), config)
-    wait_for_health!(host, config, ports.new, Keyword.get(opts, :rollback_version))
+    start_release!(host, config, ports.new, rollback_version)
+    wait_for_health!(host, config, ports.new, rollback_version)
     rotate(host, config, :in, ports.new)
-    reload_caddy(host, config, ports.new, Keyword.get(opts, :skip_hooks, true), context)
+    reload_caddy(host, config, ports.new, skip_hooks, context)
     hand_over(host, config, ports)
-    stop_old_release(host, config, ports)
     enable_new_release(host, config, ports)
-    ssh_exec(host, Caddy.write_active_port(config, ports.new), config)
+    stop_old_release(host, config, ports)
     ports.new
   end
 
@@ -97,6 +100,24 @@ defmodule Xamal.BlueGreen do
     %{active: active_port, new: new_port}
   end
 
+  defp start_release!(host, config, new_port, rollback_version) do
+    case ssh_exec(host, Systemd.start(config, new_port), config) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        rollback_failed_boot(
+          host,
+          config,
+          new_port,
+          rollback_version,
+          "Failed to start release on #{host_label(config, host)} (port #{new_port})!"
+        )
+
+        raise "Failed to start release on #{host_label(config, host)} (port #{new_port}): #{inspect(reason)}"
+    end
+  end
+
   defp wait_for_health!(host, config, new_port, rollback_version) do
     health_check = config.health_check
     delay = Configuration.readiness_delay(config)
@@ -117,14 +138,21 @@ defmodule Xamal.BlueGreen do
         say("  Health check passed on #{host_label(config, host)} (port #{new_port})", :green)
 
       {:error, :timeout} ->
-        rollback_failed_boot(host, config, new_port, rollback_version)
+        rollback_failed_boot(
+          host,
+          config,
+          new_port,
+          rollback_version,
+          "Health check timed out on #{host_label(config, host)} (port #{new_port})!"
+        )
+
         raise "Health check failed for #{host_label(config, host)} after #{health_check.timeout}s"
     end
   end
 
-  defp rollback_failed_boot(host, config, new_port, rollback_version) do
-    say("  Health check timed out on #{host_label(config, host)} (port #{new_port})!", :red)
-    ssh_exec(host, Systemd.stop(config, new_port), config)
+  defp rollback_failed_boot(host, config, new_port, rollback_version, message) do
+    say("  #{message}", :red)
+    ssh_exec(host, Systemd.stop(config, new_port), config, timeout: stop_timeout(config))
 
     if rollback_version do
       ssh_exec(host, Server.link_current(config, rollback_version), config)
@@ -146,10 +174,11 @@ defmodule Xamal.BlueGreen do
           raise "Failed to write the Caddyfile on #{host_label(config, host)}: #{inspect(reason)}"
       end
     else
-      ssh_exec(host, Caddy.write_caddyfile(config, new_port), config)
+      ssh_exec!(host, Caddy.write_caddyfile(config, new_port), config)
       reload_caddy!(host, config)
     end
 
+    ssh_exec!(host, Caddy.write_active_port(config, new_port), config)
     run_hook("post-caddy-reload", [skip_hooks: skip_hooks], context)
   end
 
@@ -198,20 +227,25 @@ defmodule Xamal.BlueGreen do
     end
   end
 
+  @doc false
+  def stop_timeout(config) do
+    (max(Configuration.drain_timeout(config), 0) + @stop_timeout_buffer_seconds) * 1000
+  end
+
   defp stop_old_release(host, config, %{active: active_port, new: new_port})
        when active_port != new_port do
     drain = Configuration.drain_timeout(config)
     say("  Stopping old release (#{drain}s drain timeout)...", :magenta)
-    ssh_exec(host, Systemd.stop(config, active_port), config)
+    ssh_exec!(host, Systemd.stop(config, active_port), config, timeout: stop_timeout(config))
   end
 
   defp stop_old_release(_host, _config, _ports), do: :ok
 
   defp enable_new_release(host, config, %{active: active_port, new: new_port}) do
-    ssh_exec(host, Systemd.enable(config, new_port), config)
+    ssh_exec!(host, Systemd.enable(config, new_port), config)
 
     if active_port != new_port do
-      ssh_exec(host, Systemd.disable(config, active_port), config)
+      ssh_exec!(host, Systemd.disable(config, active_port), config)
     end
   end
 end

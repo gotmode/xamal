@@ -10,8 +10,9 @@ defmodule Xamal.Remote do
   @spec on_hosts(command_parts(), Xamal.Context.t()) :: [{String.t(), term()}]
   @spec record_audit(String.t(), map(), Xamal.Context.t()) :: term()
   @spec read_active_port(String.t(), Xamal.Configuration.t()) :: integer() | nil
-  @spec ssh_exec(String.t(), command_parts(), Xamal.Configuration.t()) ::
+  @spec ssh_exec(String.t(), command_parts(), Xamal.Configuration.t(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
+  @spec ssh_exec!(String.t(), command_parts(), Xamal.Configuration.t(), keyword()) :: String.t()
 
   def on_primary(command_parts, context) do
     config = context.config
@@ -44,8 +45,27 @@ defmodule Xamal.Remote do
     end
   end
 
-  def ssh_exec(host, cmd, config) do
-    SSH.execute_command(host, cmd, ssh_config: config.ssh)
+  def ssh_exec(host, cmd, config, opts \\ []) do
+    SSH.execute_command(host, cmd, Keyword.put(opts, :ssh_config, config.ssh))
+  end
+
+  def ssh_exec!(host, cmd, config, opts \\ []) do
+    case ssh_exec(host, cmd, config, opts) do
+      {:ok, output} ->
+        output
+
+      {:error, {:exit_status, status, output}} ->
+        command = Enum.map_join(cmd, " ", &to_string/1)
+        label = Xamal.Configuration.host_label(config, host)
+
+        raise "SSH command failed on #{label} (exit #{status}) for `#{command}`\n#{String.trim(output)}"
+
+      {:error, reason} ->
+        command = Enum.map_join(cmd, " ", &to_string/1)
+        label = Xamal.Configuration.host_label(config, host)
+
+        raise "SSH command failed on #{label} for `#{command}` (#{inspect(reason)})"
+    end
   end
 
   @doc """
