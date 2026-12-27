@@ -97,10 +97,30 @@ defmodule Xamal.SSH.KeyProviderTest do
                {:error, {:host_key_changed, "app.example.com"}}
     end
 
-    test "a key of a type not recorded for the host is new, not changed", %{tmp_dir: dir} do
+    test "refuses an unrecorded key type when the host already has a recorded key", %{
+      tmp_dir: dir
+    } do
       opts = known_hosts(dir, ["app.example.com #{line(host_key(:ed25519))}"])
 
-      assert check(host_key(:ecdsa), "app.example.com", 22, opts) == false
+      assert check(host_key(:ecdsa), "app.example.com", 22, opts) ==
+               {:error, {:host_key_changed, "app.example.com"}}
+
+      assert check(host_key(:rsa), "app.example.com", 22, opts) ==
+               {:error, {:host_key_changed, "app.example.com"}}
+    end
+
+    test "accepts any recorded key when the host has multiple key types and refuses others", %{
+      tmp_dir: dir
+    } do
+      ed = host_key(:ed25519)
+      rsa = host_key(:rsa)
+      opts = known_hosts(dir, ["app.example.com #{line(ed)}", "app.example.com #{line(rsa)}"])
+
+      assert check(ed, "app.example.com", 22, opts) == true
+      assert check(rsa, "app.example.com", 22, opts) == true
+
+      assert check(host_key(:ecdsa), "app.example.com", 22, opts) ==
+               {:error, {:host_key_changed, "app.example.com"}}
     end
 
     test "an RSA key is found under any RSA signature algorithm", %{tmp_dir: dir} do
@@ -200,6 +220,23 @@ defmodule Xamal.SSH.KeyProviderTest do
 
       assert check(key, "direct.example.com", 22, opts) == true
       assert check(host_key(:ed25519), "direct.example.com", 22, opts) != true
+    end
+
+    test "prefer_recorded_host_keys/3 prepends algorithms for recorded keys only", %{tmp_dir: dir} do
+      rsa = host_key(:rsa)
+      opts = known_hosts(dir, ["app.example.com #{line(rsa)}"])
+
+      updated = KeyProvider.prefer_recorded_host_keys(opts, "app.example.com", 22)
+
+      assert get_in(updated, [:modify_algorithms, :prepend, :public_key]) == [
+               :"rsa-sha2-512",
+               :"rsa-sha2-256"
+             ]
+
+      assert KeyProvider.prefer_recorded_host_keys(opts, "unknown.example.com", 22) == opts
+
+      explicit = Keyword.put(opts, :preferred_algorithms, public_key: [:"ssh-ed25519"])
+      assert KeyProvider.prefer_recorded_host_keys(explicit, "app.example.com", 22) == explicit
     end
   end
 end

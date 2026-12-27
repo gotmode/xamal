@@ -16,6 +16,8 @@ defmodule Xamal.SSH.Proxy do
   closing the target connection.
   """
 
+  alias Xamal.SSH.KeyProvider
+
   @loopback ~c"127.0.0.1"
 
   @doc """
@@ -35,6 +37,8 @@ defmodule Xamal.SSH.Proxy do
   end
 
   defp direct(host, port, opts, timeout) do
+    opts = KeyProvider.prefer_recorded_host_keys(opts, host, port)
+
     with {:ok, conn} <- :ssh.connect(to_charlist(host), port, opts, timeout) do
       {:ok, conn, fn -> :ok end}
     end
@@ -42,7 +46,11 @@ defmodule Xamal.SSH.Proxy do
 
   defp via_jump_host(host, port, proxy, opts, timeout) do
     {jump_user, jump_host, jump_port} = parse_proxy(proxy, opts)
-    jump_opts = Keyword.put(opts, :user, to_charlist(jump_user))
+
+    jump_opts =
+      opts
+      |> Keyword.put(:user, to_charlist(jump_user))
+      |> KeyProvider.prefer_recorded_host_keys(jump_host, jump_port)
 
     with {:ok, jump} <- :ssh.connect(to_charlist(jump_host), jump_port, jump_opts, timeout),
          {:ok, local_port} <- tunnel(jump, host, port, timeout),
@@ -89,9 +97,12 @@ defmodule Xamal.SSH.Proxy do
   # local port, so there it is not saved.
   defp for_target(opts, host, port) do
     case Keyword.get(opts, :key_cb) do
-      {Xamal.SSH.KeyProvider, private} ->
+      {KeyProvider, private} ->
         private = Keyword.put(private, :host_key_for, {to_string(host), port})
-        Keyword.put(opts, :key_cb, {Xamal.SSH.KeyProvider, private})
+
+        opts
+        |> Keyword.put(:key_cb, {KeyProvider, private})
+        |> KeyProvider.prefer_recorded_host_keys(host, port)
 
       _other ->
         Keyword.put(opts, :save_accepted_host, false)

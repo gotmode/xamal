@@ -11,12 +11,13 @@ defmodule Xamal.SSH.KeyProvider do
 
   A server's host key is checked against `known_hosts` in the user's SSH
   directory (`~/.ssh`, or the `:user_dir` connect option), the same file
-  OpenSSH and the `scp` transfers use:
+  OpenSSH and the `scp` transfers use.
 
   - a host seen for the first time is accepted and recorded,
   - a host whose recorded key matches is accepted,
-  - a host that presents a different key of a type already recorded for it is
-    refused, as is a key the file marks `@revoked`.
+  - a host that presents a key not matching any recorded key for it
+    (including a different key algorithm) is refused, as is a key the file
+    marks `@revoked`.
 
   This is `StrictHostKeyChecking=accept-new`. Erlang's own lookup answers
   "not known" both for a new host and for a changed key, and cannot read the
@@ -132,16 +133,72 @@ defmodule Xamal.SSH.KeyProvider do
   end
 
   # A certificate authority line vouches for certificates, which this client
-  # does not present or check, so it never counts as a recorded key.
+  # does not present or check, so it never counts as a recorded key. Any
+  # regular recorded key for the host locks the host regardless of algorithm,
+  # so offering an unrecorded key type cannot bypass known_hosts under
+  # accept-new.
   defp verdict(entries, type, blob, hosts) do
-    recorded = for {nil, ^type, recorded_blob} <- entries, do: recorded_blob
+    recorded =
+      for {nil, recorded_type, recorded_blob} <- entries, do: {recorded_type, recorded_blob}
 
     cond do
       {"revoked", type, blob} in entries -> {:error, :revoked_key}
-      blob in recorded -> true
+      {type, blob} in recorded -> true
       recorded == [] -> false
       true -> {:error, {:host_key_changed, hosts |> hd() |> host_name()}}
     end
+  end
+
+  @doc """
+  Prepend the `:public_key` algorithms matching keys already recorded for
+  `host` and `port` in `known_hosts` to `:modify_algorithms`, so a multi-key
+  server offers its recorded key first. Leaves `opts` unchanged if the host
+  has no recorded keys or the caller already set `:preferred_algorithms`.
+  """
+  def prefer_recorded_host_keys(opts, host, port) do
+    if Keyword.has_key?(opts, :preferred_algorithms) do
+      opts
+    else
+      case recorded_host_key_algorithms(host, port, opts) do
+        [] -> opts
+        algs -> prepend_public_key_algorithms(opts, algs)
+      end
+    end
+  end
+
+  defp recorded_host_key_algorithms(host, port, opts) do
+    case File.read(known_hosts_path(opts)) do
+      {:ok, contents} ->
+        supported = Keyword.get(:ssh.default_algorithms(), :public_key, [])
+
+        contents
+        |> entries(names([host], port))
+        |> Enum.flat_map(fn
+          {nil, type, _blob} -> algorithms_for_key_type(type)
+          _marker -> []
+        end)
+        |> Enum.uniq()
+        |> Enum.filter(&(&1 in supported))
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  defp algorithms_for_key_type("ssh-ed25519"), do: [:"ssh-ed25519"]
+  defp algorithms_for_key_type("ssh-ed448"), do: [:"ssh-ed448"]
+  defp algorithms_for_key_type("ecdsa-sha2-nistp256"), do: [:"ecdsa-sha2-nistp256"]
+  defp algorithms_for_key_type("ecdsa-sha2-nistp384"), do: [:"ecdsa-sha2-nistp384"]
+  defp algorithms_for_key_type("ecdsa-sha2-nistp521"), do: [:"ecdsa-sha2-nistp521"]
+  defp algorithms_for_key_type("ssh-rsa"), do: [:"rsa-sha2-512", :"rsa-sha2-256", :"ssh-rsa"]
+  defp algorithms_for_key_type(_), do: []
+
+  defp prepend_public_key_algorithms(opts, algs) do
+    modify = Keyword.get(opts, :modify_algorithms, [])
+    prepend = Keyword.get(modify, :prepend, [])
+    existing = Keyword.get(prepend, :public_key, [])
+    updated_prepend = Keyword.put(prepend, :public_key, Enum.uniq(existing ++ algs))
+    Keyword.put(opts, :modify_algorithms, Keyword.put(modify, :prepend, updated_prepend))
   end
 
   # A line names a host when one of its patterns matches and none of its

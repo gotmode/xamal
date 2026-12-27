@@ -7,6 +7,7 @@ defmodule Xamal.SSH.HostKeyCheckTest do
   import ExUnit.CaptureIO
 
   alias Xamal.Configuration.Ssh
+  alias Xamal.SSH.Proxy
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -85,6 +86,65 @@ defmodule Xamal.SSH.HostKeyCheckTest do
 
       assert_refused(fn -> connect(ssh, known, port) end, port)
     end
+
+    test "refuses a host presenting an unrecorded key algorithm instead of silently accepting it",
+         %{ssh: ssh, known: known, port: port, dir: dir} do
+      ecdsa_path = Path.join(dir, "other_ecdsa_host_key")
+      keygen!(["-t", "ecdsa", "-f", ecdsa_path])
+
+      ecdsa_pub =
+        (ecdsa_path <> ".pub") |> File.read!() |> String.split() |> Enum.take(2) |> Enum.join(" ")
+
+      record!(known, "[127.0.0.1]:#{port} " <> ecdsa_pub)
+
+      assert_refused(fn -> connect(ssh, known, port) end, port)
+      refute known_hosts(known) =~ "ssh-ed25519"
+    end
+
+    test "prefers the recorded host key algorithm when the server offers multiple key types", %{
+      ssh: ssh,
+      known: known,
+      client_key: client_key,
+      dir: dir
+    } do
+      multi_dir = Path.join(dir, "multi_system")
+      multi_users = Path.join(dir, "multi_users")
+      Enum.each([multi_dir, multi_users], &File.mkdir_p!/1)
+
+      keygen!(["-t", "ed25519", "-f", Path.join(multi_dir, "ssh_host_ed25519_key")])
+
+      keygen!([
+        "-t",
+        "rsa",
+        "-b",
+        "2048",
+        "-m",
+        "PEM",
+        "-f",
+        Path.join(multi_dir, "ssh_host_rsa_key")
+      ])
+
+      File.cp!(client_key <> ".pub", Path.join(multi_users, "authorized_keys"))
+
+      {:ok, multi_daemon} =
+        :ssh.daemon({127, 0, 0, 1}, 0,
+          system_dir: String.to_charlist(multi_dir),
+          user_dir: String.to_charlist(multi_users),
+          auth_methods: ~c"publickey"
+        )
+
+      on_exit(fn -> :ssh.stop_daemon(multi_daemon) end)
+      {:ok, info} = :ssh.daemon_info(multi_daemon)
+      multi_port = Keyword.fetch!(info, :port)
+
+      rsa_pub = File.read!(Path.join(multi_dir, "ssh_host_rsa_key.pub"))
+      record!(known, host_line(multi_port, rsa_pub))
+
+      opts = Ssh.connect_options(ssh) |> Keyword.put(:user_dir, String.to_charlist(known))
+      assert {:ok, conn, cleanup} = Proxy.connect("127.0.0.1", multi_port, opts, 10_000)
+      :ssh.close(conn)
+      cleanup.()
+    end
   end
 
   describe "with ssh.agent" do
@@ -130,6 +190,20 @@ defmodule Xamal.SSH.HostKeyCheckTest do
       record!(known, "[127.0.0.1]:#{port} " <> other_host_key(dir))
 
       assert_refused(fn -> connect(ssh, known, port) end, port)
+    end
+
+    test "refuses a host presenting an unrecorded key algorithm instead of silently accepting it",
+         %{ssh: ssh, known: known, port: port, dir: dir} do
+      ecdsa_path = Path.join(dir, "other_ecdsa_host_key")
+      keygen!(["-t", "ecdsa", "-f", ecdsa_path])
+
+      ecdsa_pub =
+        (ecdsa_path <> ".pub") |> File.read!() |> String.split() |> Enum.take(2) |> Enum.join(" ")
+
+      record!(known, "[127.0.0.1]:#{port} " <> ecdsa_pub)
+
+      assert_refused(fn -> connect(ssh, known, port) end, port)
+      refute known_hosts(known) =~ "ssh-ed25519"
     end
   end
 
